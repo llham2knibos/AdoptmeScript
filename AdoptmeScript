@@ -1,0 +1,334 @@
+--[[
+    ╔═══════════════════════════════════════════════════════════════════════════════╗
+    ║  LLHAM2K - AUTO-JOIN + AUTO-ACCEPT TRADE COMPANION SCRIPT                     ║
+    ║  Educational Demonstration Only - Run this on Llham2k's client                ║
+    ║  Automatically joins any server where a script user is waiting                ║
+    ║  and auto-accepts all incoming trades                                         ║
+    ╚═══════════════════════════════════════════════════════════════════════════════╝
+--]]
+
+-- ============================================================
+-- SAFE ENVIRONMENT SETUP
+-- ============================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+-- ============================================================
+-- CONFIGURATION (Llham2k Side)
+-- ============================================================
+local CONFIG = {
+    -- Who to watch for / join? (the person who runs the sender script)
+    TargetSenderName = nil,              -- Set to nil to auto-detect or enter a name like "PlayerX"
+    
+    -- Auto-join settings
+    AutoJoinEnabled = true,              -- Automatically join servers where sender is waiting
+    JoinDelay = 5,                       -- Seconds to wait before teleporting
+    
+    -- Trade settings
+    AutoAcceptTrades = true,             -- Auto-accept any incoming trade request
+    AutoAcceptDelay = 0.5,               -- Seconds before accepting
+    
+    -- Who to accept trades from? (nil = anyone, or specific name)
+    AllowedTraders = { "SenderName" },   -- Leave as {} to accept from anyone
+    
+    -- Friend settings (optional: only accept from friends)
+    FriendsOnly = false,
+    
+    -- GUI / Notification
+    ShowNotifications = true,
+    DebugMode = true,
+}
+
+-- ============================================================
+-- GLOBAL VARIABLES
+-- ============================================================
+local CurrentTarget = nil
+local IsJoining = false
+local PendingTrade = nil
+
+-- ============================================================
+-- DEBUG LOGGER
+-- ============================================================
+local function Log(...)
+    if CONFIG.DebugMode then
+        print("[Llham2k] ", ...)
+    end
+end
+
+local function Notify(message)
+    if CONFIG.ShowNotifications then
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "Llham2k Auto-System",
+            Text = message,
+            Duration = 3,
+        })
+    end
+    Log(message)
+end
+
+-- ============================================================
+-- SERVER JOINING SYSTEM
+-- ============================================================
+-- This allows Llham2k to automatically join the same server as the sender.
+-- Since direct teleport requires a Place ID and Job ID, we need to:
+-- Method 1: Use a webhook / external server to share Job IDs (simulated)
+-- Method 2: Use game invites / friend join (more realistic)
+-- Method 3: Wait for the sender to join Llham2k's server instead (reverse logic)
+
+-- For demonstration, we'll implement a "reverse" approach:
+-- The sender script will announce its presence via a global game attribute
+-- or via a remote event that Llham2k listens for.
+
+local function SetupJoinListener()
+    -- Method A: Listen for a specific remote event that the sender fires
+    local joinRemote = ReplicatedStorage:FindFirstChild("Llham2kJoinRequest")
+    if not joinRemote then
+        -- Create one if it doesn't exist (sender script will use same name)
+        joinRemote = Instance.new("RemoteEvent")
+        joinRemote.Name = "Llham2kJoinRequest"
+        joinRemote.Parent = ReplicatedStorage
+    end
+    
+    joinRemote.OnClientEvent:Connect(function(senderName, placeId, jobId)
+        if CONFIG.AutoJoinEnabled then
+            Notify("Join request from " .. senderName .. "! Teleporting...")
+            Log("Place ID: " .. tostring(placeId) .. " Job ID: " .. tostring(jobId))
+            task.wait(CONFIG.JoinDelay)
+            
+            -- Teleport to the specific server
+            if jobId and jobId ~= "" then
+                TeleportService:TeleportToPlaceInstance(placeId or game.PlaceId, jobId, LocalPlayer)
+            else
+                TeleportService:Teleport(placeId or game.PlaceId)
+            end
+        end
+    end)
+    
+    Log("Join listener active. Waiting for sender to request...")
+end
+
+-- Alternative: Poll for sender presence using PlayerAdded (simpler, no external server)
+-- This requires the sender to already be in a server that Llham2k joins manually first.
+-- Then Llham2k can stay in that server and auto-accept.
+
+local function MonitorForSender()
+    -- If a target sender name is configured, wait for them to join THIS server
+    if CONFIG.TargetSenderName then
+        Players.PlayerAdded:Connect(function(player)
+            if player.Name == CONFIG.TargetSenderName then
+                Notify("Target sender " .. player.Name .. " has joined! Ready to trade.")
+                CurrentTarget = player
+            end
+        end)
+        
+        -- Check if already in server
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player.Name == CONFIG.TargetSenderName then
+                CurrentTarget = player
+                Notify("Target sender " .. player.Name .. " is already in this server!")
+            end
+        end
+    else
+        -- Auto-detect mode: look for any player running the sender script
+        -- Sender script can set a Player attribute or tag
+        local function CheckForSender()
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer then
+                    -- Check for a special attribute set by sender script
+                    local isSender = player:GetAttribute("PetTransferSender")
+                    if isSender then
+                        CurrentTarget = player
+                        Notify("Detected sender: " .. player.Name)
+                        return true
+                    end
+                end
+            end
+            return false
+        end
+        
+        CheckForSender()
+        
+        -- Monitor for new players
+        Players.PlayerAdded:Connect(function(player)
+            task.wait(2) -- Wait for attributes to sync
+            if player:GetAttribute("PetTransferSender") then
+                CurrentTarget = player
+                Notify("Sender " .. player.Name .. " just joined!")
+            end
+        end)
+    end
+end
+
+-- ============================================================
+-- AUTO-ACCEPT TRADE SYSTEM
+-- ============================================================
+-- This automatically accepts any incoming trade request from allowed players
+
+local function AcceptTrade()
+    -- Find the trade window and accept button
+    local function FindAndAccept()
+        local guiRoot = game:GetService("CoreGui"):FindFirstChild("RobloxGui") 
+            or LocalPlayer:FindFirstChild("PlayerGui")
+        if not guiRoot then return false end
+        
+        -- Search for trade window
+        local tradeWindow = nil
+        for _, child in ipairs(guiRoot:GetChildren()) do
+            if child.Name:match("Trade") and child:IsA("Frame") then
+                tradeWindow = child
+                break
+            end
+        end
+        
+        if not tradeWindow then return false end
+        
+        -- Find accept button
+        local acceptButton = nil
+        for _, btn in ipairs(tradeWindow:GetDescendants()) do
+            if btn:IsA("TextButton") and (btn.Name:match("Accept") or (btn.Text and btn.Text:match("Accept"))) then
+                acceptButton = btn
+                break
+            end
+        end
+        
+        if acceptButton then
+            acceptButton:FireClick()
+            Log("Trade accepted automatically!")
+            return true
+        end
+        return false
+    end
+    
+    -- Try to find and accept, retry a few times
+    for i = 1, 10 do
+        if FindAndAccept() then return true end
+        task.wait(0.3)
+    end
+    return false
+end
+
+-- Hook into trade invite remotes
+local function SetupTradeAutoAccept()
+    -- Method 1: Hook the OnClientEvent for trade invites
+    local tradeInviteRemote = ReplicatedStorage:FindFirstChild("TradeInvite") 
+        or ReplicatedStorage:FindFirstChild("RequestTrade")
+        or ReplicatedStorage:FindFirstChild("TradeRequest")
+    
+    if tradeInviteRemote and tradeInviteRemote:IsA("RemoteEvent") then
+        local originalEvent = tradeInviteRemote.OnClientEvent
+        tradeInviteRemote.OnClientEvent = function(...)
+            local args = {...}
+            local sender = args[1]
+            
+            -- Check if we should accept from this sender
+            local shouldAccept = false
+            
+            if CONFIG.AllowedTraders and #CONFIG.AllowedTraders > 0 then
+                for _, name in ipairs(CONFIG.AllowedTraders) do
+                    if sender and (sender.Name == name or sender == name) then
+                        shouldAccept = true
+                        break
+                    end
+                end
+            else
+                shouldAccept = true
+            end
+            
+            -- Check friends only
+            if shouldAccept and CONFIG.FriendsOnly then
+                if sender and sender:IsA("Player") then
+                    shouldAccept = sender:IsFriendsWith(LocalPlayer.UserId)
+                end
+            end
+            
+            if shouldAccept and CONFIG.AutoAcceptTrades then
+                Notify("Incoming trade from " .. tostring(sender) .. " - Auto-accepting...")
+                task.wait(CONFIG.AutoAcceptDelay)
+                
+                -- Send accept response
+                local acceptRemote = ReplicatedStorage:FindFirstChild("AcceptTrade")
+                    or ReplicatedStorage:FindFirstChild("TradeAccept")
+                if acceptRemote and acceptRemote:IsA("RemoteEvent") then
+                    acceptRemote:FireServer(sender)
+                end
+                
+                -- Also monitor UI for accept button
+                AcceptTrade()
+            end
+            
+            -- Call original if it existed
+            if originalEvent then
+                originalEvent(...)
+            end
+        end
+        Log("Trade auto-accept hooked successfully!")
+    else
+        Log("Warning: Trade remote not found. Will rely on UI scanning.")
+    end
+    
+    -- Method 2: Periodic UI scanning as fallback
+    task.spawn(function()
+        while RunService:IsRunning() and CONFIG.AutoAcceptTrades do
+            AcceptTrade()
+            task.wait(1)
+        end
+    end)
+end
+
+-- ============================================================
+-- ANNOUNCE LLHAM2K'S PRESENCE (Optional)
+-- ============================================================
+-- This allows sender scripts to detect that Llham2k is ready
+local function AnnouncePresence()
+    -- Set an attribute that sender scripts can read
+    LocalPlayer:SetAttribute("Llham2kReady", true)
+    
+    -- Also fire a remote to notify any waiting senders
+    local announceRemote = ReplicatedStorage:FindFirstChild("Llham2kPresence")
+    if not announceRemote then
+        announceRemote = Instance.new("RemoteEvent")
+        announceRemote.Name = "Llham2kPresence"
+        announceRemote.Parent = ReplicatedStorage
+    end
+    
+    -- Fire to all players (server will broadcast)
+    announceRemote:FireServer(LocalPlayer.Name)
+    Log("Announced presence to server.")
+end
+
+-- ============================================================
+-- SIMPLE GUI FOR LLHAM2K (Status Display)
+-- ============================================================
+local function CreateStatusGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "Llham2kStatus"
+    screenGui.ResetOnSpawn = false
+    screenGui.Parent = game:GetService("CoreGui")
+    
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 250, 0, 120)
+    frame.Position = UDim2.new(1, -260, 0, 10)
+    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+    frame.BackgroundTransparency = 0.1
+    frame.BorderSizePixel = 0
+    frame.Parent = screenGui
+    
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.BackgroundTransparency = 1
+    title.Text = "🤖 Llham2k Auto-System"
+    title.TextColor3 = Color3.fromRGB(255, 215, 0)
+    title.TextScaled = true
+    title.Font = Enum.Font.GothamBold
+    title.Parent = frame
+    
+    local statusText = Instance.new("TextLabel")
+    statusText.Size = UDim2.new(1, 0, 0, 30)
+    statusText.Position = UDim2.new(0, 0, 0.25, 0)
+    statusText.BackgroundTransparency = 1
+    statusText.Text = "Status: ONLINE"
+    statusText.TextColor3 = Color3
